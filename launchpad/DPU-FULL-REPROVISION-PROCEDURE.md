@@ -302,12 +302,114 @@ instant retry.
   power-cycle action, though this is very unlikely to be the primary
   cause given the OS identity finding above.
 
-- **This is beyond anything fixable from Kubernetes/NICo/DPF config or
-  switch config.** It's a BFB/firmware-level flashing problem on this
-  specific physical hardware. Next step needs either direct host-level
-  reflashing tooling (which itself needs the console access we don't
-  have — circular) or escalation to NVIDIA hardware/firmware support for
-  this specific tray.
+- **Update — found a plausible mechanism, and one real fix along the way
+  (2026-12-02, continued investigation):**
+
+  Checked `Systems/Bluefield`'s `Boot` object: `BootSourceOverrideTarget`
+  was correctly `UefiHttp` (pointing at
+  `http://172.16.3.253:8080/public/blobs/internal/aarch64/ipxe.efi`, i.e.
+  DPF's intended RHCOS-install chain-load path) but
+  `BootSourceOverrideEnabled` was `Disabled`. Redfish one-time boot
+  overrides are consumed after a single use and auto-reset to `Disabled`
+  — strongly suggesting DPF set this correctly once during its own flash
+  sequence, but nothing re-arms it on subsequent reboots (including every
+  reboot we triggered today), so the device always fell through to its
+  normal `BootOrder` (the pre-existing local Ubuntu install) instead of
+  ever re-attempting the network-install chain.
+
+  **Re-armed it** (`PATCH Boot: {BootSourceOverrideEnabled: "Once",
+  BootSourceOverrideTarget: "UefiHttp"}`) and rebooted while watching the
+  console live. This time it genuinely attempted `Start HTTP Boot over
+  IPv4` — real progress, never seen before today. It got DHCP (multiple
+  OFFERs, using the oob0/management MAC `e0:9d:73:87:03:84`, not `p0`'s
+  `...70` — this chain-load happens over the **management** network, not
+  the underlay) but then failed:
+  ```
+  Error: Could not retrieve NBP file size from HTTP server.
+  Error: Server response timeout.
+  Failed to boot 'NET-OOB-IPV4-HTTP'
+  ```
+  Retried automatically over IPv6 — same failure
+  (`Unexpected network error`). Fell back to the same local Ubuntu kernel
+  both times.
+
+  **Root cause of *that* failure, confirmed independently:**
+  `nico-pxe-external`'s MetalLB VIP (`172.16.3.253:8080`, serving the
+  `ipxe.efi` chain-load target) was unreachable via direct `curl` from the
+  bastion (`Trying 172.16.3.253:8080...` with no response) — genuine TCP
+  connection timeout, not ICMP-only silence (ICMP is unreliable evidence
+  here: `172.16.3.251`/nico-dhcp's VIP also doesn't answer ping despite
+  being proven to work for real DHCP traffic). Found MetalLB's speaker
+  (`openshift-operators` namespace, not `metallb-system` — a DaemonSet
+  named `speaker`) had **zero log mentions of `172.16.3.253`/`nico-pxe`
+  ever**, while sibling VIPs in the same pool (`172.16.3.250`-`.253`)
+  work. `metallb.universe.tf/allow-shared-ip` is correctly set and
+  matching on both `nico-pxe-external`/`nico-pxe-external-80` (which
+  share this VIP), ruling that out as the cause.
+
+  **Fix attempted:** restarted the speaker pod
+  (`oc delete pod speaker-<name> -n openshift-operators`). The new
+  speaker instance *did* log `"event":"serviceAnnounced","ips":
+  ["172.16.3.253"]` for `nico-pxe-external`/`-80` — so the announcement
+  itself now fires — but the VIP was **still unreachable** via `curl`
+  immediately after. Not yet root-caused further (something beyond the
+  L2 announcement itself — pod readiness, NetworkPolicy, or a
+  longer MetalLB/ARP convergence delay we didn't wait out).
+
+  **Important historical evidence found while investigating:**
+  `nico-pxe`'s own pod logs show **real, successful, repeated requests**
+  from `172.16.2.18` (this DPU's management-network address at the time)
+  hitting `GET /api/v0/tls/root_ca` → `200 OK`, once every ~6-7 minutes,
+  continuously for 2+ hours on **2026-11-30** (`08:18`–`10:25` UTC), then
+  stopping entirely — no further requests since, including through all of
+  today's reprovisioning. This means some agent on this DPU *was* able to
+  reach `nico-pxe` successfully in the past (via the management network,
+  not the underlay) and fetch its TLS root CA, but got stuck repeating
+  that exact one step for hours before going silent (likely due to a
+  subsequent reboot). This is a different, additional data point — not
+  yet reconciled with the "device boots stock Ubuntu, nothing NICo-aware
+  is installed" finding above; possibly a different boot/lease from
+  before the OS identity was confirmed, or evidence that *something*
+  NICo-aware does run on this image but gets stuck past the root-CA
+  fetch step. Not re-investigated further this session.
+
+  **Separately confirmed:** the firmware mismatch note still stands —
+  `bfvcheck` showed `FW: ERROR` (failed to detect) on this latest boot,
+  versus a clean version mismatch report the first time. Still unresolved
+  whether a true power cycle (not `GracefulRestart`) would change
+  anything.
+
+- **Bottom line after all of today's investigation:** multiple real,
+  independent problems were found and either fixed or isolated:
+  1. DPUFlavor port-hiding bug — **fixed**.
+  2. DPUNode stale device reference after manual reprovision — **fixed**.
+  3. OpenShift SCC rejections for several nico-core components —
+     **fixed**.
+  4. kustomize snap-confinement tmpdir bug — **fixed**.
+  5. Wrong BMC credential store (`bmc-shared-password` vs Vault) —
+     **fixed**.
+  6. Wrong/stale MAC in Vault + `nico-dhcp` allowlist — **fixed**.
+  7. DPU boots stock Ubuntu instead of RHCOS; UEFI HTTP boot override
+     wasn't being re-armed — **root cause identified, one-time manual
+     workaround demonstrated (re-arming the override via Redfish before
+     each reboot), but the underlying "why doesn't DPF re-arm this
+     itself" question is unanswered** — would need `dpf-hcp-provisioner-operator`/`doca-platform`
+     source investigation to find where this override should be
+     (re-)set during the provisioning flow.
+  8. `nico-pxe-external`'s MetalLB VIP not being reachable even when
+     MetalLB logs say it's announcing — **not fixed, not fully
+     root-caused**. This is very likely the actual blocker preventing
+     the HTTP-boot-triggered RHCOS install from ever completing, since
+     without reaching `172.16.3.253:8080` the iPXE chain-load (and
+     whatever it would install) can never happen.
+
+  **Next concrete step, if continuing:** get `nico-pxe-external`'s VIP
+  reliably reachable (dig into MetalLB `FRRConfiguration`/BGP state if
+  this site uses BGP mode rather than pure layer2, check
+  `NetworkPolicy` objects in `nico-system`, check if the pod itself
+  needs a restart too, not just the speaker), then re-arm the one-time
+  UEFI HTTP boot override and watch the console again to confirm the
+  full chain actually completes into a real RHCOS install this time.
 - **Not yet reached:** `InterfaceInitialized`, `OSInstalled`,
   `Ready`/`Operational` for this DPU object — the original hang this whole
   reprovision was meant to test (whether the flavor fix clears
