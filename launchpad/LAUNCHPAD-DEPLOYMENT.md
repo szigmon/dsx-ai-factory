@@ -127,6 +127,20 @@ Don't confuse it with the similarly-named
 directly to `--post-renderer` fails with `unable to find binary`. Always use
 the `PATH`-based invocation above, not a hardcoded path into the submodule.
 
+**Gotcha:** on the LaunchPad bastion, `kustomize` is installed via snap
+(strict confinement, only the `home`/`network`/`removable-media` interfaces
+connected). `render.sh` originally used `mktemp -d` (defaults to system
+`/tmp`), which the confined `kustomize` binary can't see — snapd silently
+substitutes an empty `/var/lib/snapd/void` for any path outside what its
+interfaces grant, so `kustomize build` fails with `unable to find
+kustomization.yaml` even though the real directory is populated correctly.
+This only surfaces when `--post-renderer-args` is actually used (without
+it, `render.sh` never calls `kustomize build` at all) — which nothing did
+until the SCC-fix patches above. Fixed in `render.sh` by creating the temp
+directory under `$HOME` instead (`mktemp -d
+"$HOME/.kustomize-post-renderer.XXXXXX"`), which the `home` interface
+covers.
+
 `--reuse-values` is important — it preserves whatever `--set` flags an
 earlier deploy used (e.g. certificate DNS names, image registry overrides)
 that aren't captured in the values files themselves.
