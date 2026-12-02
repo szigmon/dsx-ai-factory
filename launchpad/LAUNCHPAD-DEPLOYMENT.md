@@ -231,6 +231,21 @@ oc rollout status deployment/nico-dhcp -n nico-system --timeout=90s
 Applied and verified live on 2026-11-26 — `nico-dhcp` came back healthy
 with the allowlist active.
 
+**Update 2026-12-02: this does not survive `nico-api` restarts, and the
+original MAC was wrong.** `nico-dhcp-config` is generated dynamically by
+`nico-api` at runtime from its own site config, not by the Helm chart — so
+there's no way to make this durable via `kustomize/nico-core/` (which only
+patches Helm's rendered output at deploy time, before this ConfigMap even
+exists) or via NICo's TOML config (no `client-class`/allowlist option
+exists in `infra-controller`'s config schema). By the time this was
+re-checked, the allowlist had reverted to completely absent (no filtering
+at all, not just stale) — same non-durable-override pattern as the
+`DPUFlavor` issue elsewhere in this doc. Separately, the original MAC for
+tray-6 (`e0:9d:73:87:03:70`) didn't match the actual deployed DPU's MAC
+(`e0:9d:73:87:03:85`) — re-patched with the correct MAC. **This needs to be
+reapplied after every `nico-api` restart** until/unless NICo gains a
+config-driven way to express this.
+
 ### Manual step: Vault BMC credential seeding (not yet done)
 
 `secrets/machines/bmc/` only has a generic `site/root` entry as of
