@@ -187,6 +187,57 @@ instant retry.
 
 ---
 
+## Separate finding: tray-6's x86 host has its own, unrelated problem
+
+While trying to get `rshim` access to the DPU from its paired x86 host
+(compute-tray-6), found a **second, independent** hardware/network-level
+issue — not the DPU, not RHCOS, a completely separate machine.
+
+**How we found the host at all:** LaunchPad's own "Compute Trays"
+documentation page lists, per tray, the DPU BMC/OOB MACs (confirming our
+earlier MAC findings exactly: DPU BMC `e0:9d:73:87:03:85`, DPU Host OOB
+(`oob_net0`) `e0:9d:73:87:03:84`, DPU `p0` `e0:9d:73:87:03:70` — all now
+independently confirmed against NVIDIA's own asset records, not just our
+own switch-side discovery) **and** the Tray Host's own OOB MAC
+(`c4:ef:bb:1b:09:0c`, `bond0`/`enP5p9s0`) and the Tray's own separate BMC
+(`Tray BMC (AMI MegaRAC)`, distinct from the DPU BMC, documented
+credential profile). Resolved both via switch MAC tables: Tray Host OOB →
+`172.16.2.108` (SSH open, real Ubuntu banner, but no known OS credential —
+not pursued, no brute-forcing), Tray BMC → `172.16.2.66` (Redfish/web
+login succeeded with the documented "Compute tray BMC" credential profile
+from LaunchPad's own Access and Networks page — not repeated here).
+
+**What we found via the Tray BMC's KVM console:** the host is running
+NVIDIA LaunchPad's own `lp-installer` tooling (Ubuntu `subiquity`
+autoinstall) to provision its own OS — and it's stuck. Confirmed via live
+observation (not a frozen viewer — restarting the KVM session showed the
+exact same live, continuing pattern) that the host's `eth0` interface is
+**continuously flapping**: `NEW → CHANGE → DEL → probe`, repeating
+indefinitely in real time. This is almost certainly what crashed the
+original autoinstall attempt (`written to /var/crash/....crash`, "An
+error occurred. Press enter to start a shell") and is now preventing any
+retry from ever stabilizing.
+
+**Not yet root-caused** — candidates: a flaky physical link/cable, a
+switch-port issue on `gb300-01-sn2201dc-mgmt-sw-02 swp6` (the host's OOB
+port), a NIC/driver problem, or the "ARP flux" condition LaunchPad's own
+Compute Trays documentation explicitly flags for these bonded NICs
+(pointing at NVIDIA's DGX OS user guide for mitigation). Next step if
+continuing: check interface/error counters on `swp6` for signs of a real
+physical-layer problem, or get the switch-port's link state history.
+
+**Why this matters for the DPU work:** this host is what we need working
+(any OS) to run `rshim` from and get an independent, lower-level view of
+the DPU's boot/disk state. It's currently unusable for that — not because
+of anything related to the DPU's own RHCOS issue, but because of this
+separate, host-local networking fault. **Two independent hardware/network
+issues are now blocking further progress**, neither fixable from
+Kubernetes/NICo/DPF/switch config:
+1. DPU: BFB flashes successfully, never boots into it (needs NVIDIA
+   firmware support).
+2. Tray-6 host: `eth0` won't hold a stable link, blocking its own OS
+   install (needs physical/driver-level investigation).
+
 ## Status as of 2026-12-02 09:20 UTC (this run)
 
 - Step 0 (flavor fix): **done** — `nico-deployment-v2` points at
