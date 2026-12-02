@@ -403,13 +403,46 @@ instant retry.
      without reaching `172.16.3.253:8080` the iPXE chain-load (and
      whatever it would install) can never happen.
 
-  **Next concrete step, if continuing:** get `nico-pxe-external`'s VIP
-  reliably reachable (dig into MetalLB `FRRConfiguration`/BGP state if
-  this site uses BGP mode rather than pure layer2, check
-  `NetworkPolicy` objects in `nico-system`, check if the pod itself
-  needs a restart too, not just the speaker), then re-arm the one-time
-  UEFI HTTP boot override and watch the console again to confirm the
-  full chain actually completes into a real RHCOS install this time.
+  **Correction after further testing:** the "confirmed via bastion curl"
+  claim above was based on flawed methodology. `172.16.3.250`
+  (nico-api's VIP — known-working all session) is **also** unreachable
+  via direct `curl` from the bastion, and `traceroute` to the whole
+  `172.16.3.0/24` subnet dies after one hop from the bastion — this
+  network simply isn't routed to/from the bastion's position at all,
+  for any address in it, working or not. Retesting from the switch
+  itself (which has genuine routing to this subnet, confirmed by
+  successfully relaying real DHCP traffic) showed the same ambiguous
+  non-response for **both** `.253` and the known-working `.250` — ARP
+  resolves correctly for both (same MAC, control-plane-3's own NIC,
+  `proto zebra`), but neither responds to a `curl` *originated from the
+  switch's own control-plane CPU*. This suggests self-originated test
+  traffic from these network-infrastructure boxes isn't a valid
+  reachability test at all (works differently than traffic being
+  relayed/forwarded through them) — **not** that `nico-pxe`'s VIP is
+  specifically broken. That conclusion doesn't hold up; retracted.
+
+  **What's still real and reproducible:** reran the UEFI HTTP boot
+  override test a second time, independently — identical result both
+  times (DHCP succeeds via the oob0/management path, fetching the
+  `ipxe.efi` boot file via HTTP then times out, retries over IPv6 with
+  the same failure, falls back to the existing local Ubuntu install).
+  This is confirmed reproducible, not transient. But *why* the HTTP
+  fetch specifically times out is genuinely unresolved — could still be
+  `nico-pxe`/MetalLB, could be something in the cross-VLAN routing path
+  from the management network (172.16.2.x, where this HTTP boot runs)
+  to the underlay (172.16.3.x, where the boot server's VIP lives), or
+  something else entirely. No further progress possible without either
+  a real test host that's actually on `172.16.3.0/24` (not a switch or
+  the bastion), or direct NVIDIA/network engineering involvement to
+  trace the exact failure point.
+
+  **Next concrete step, if continuing:** find or create a real test
+  client on `172.16.3.0/24` itself (not the bastion, not a switch CPU)
+  to properly test `172.16.3.253:8080` reachability — e.g., a temporary
+  pod/VM attached to that network, or coordinate with whoever can
+  access `control-plane-3` directly (the node actually running
+  `nico-pxe`) to curl the VIP from there. That's the only way to get a
+  trustworthy answer to "is this VIP actually broken."
 - **Not yet reached:** `InterfaceInitialized`, `OSInstalled`,
   `Ready`/`Operational` for this DPU object — the original hang this whole
   reprovision was meant to test (whether the flavor fix clears
