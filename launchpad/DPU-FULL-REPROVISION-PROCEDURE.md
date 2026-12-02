@@ -130,42 +130,60 @@ oc patch dpunode <node-name> -n dpf-operator-system --type merge \
 Verify `NodeAttached` flips to `True` and a new `DPU` object appears
 (`oc get dpu -n dpf-operator-system`) — this can take ~20-30s.
 
-## Step 4 — Vault BMC credential (likely needed)
+## Step 4 — Two SEPARATE BMC credential stores — don't confuse them
 
 If the new `DPUDevice`'s `Initialized` condition shows:
 ```
 Error: "failed to initialize password: the default BMC password has been
 changed and the given password is wrong"
 ```
-this device's real BMC credential was never seeded into Vault (see
-`LAUNCHPAD-DEPLOYMENT.md`'s "Manual step: Vault BMC credential seeding"
-section — this is a known, deliberately-manual gap, not specific to this
-reprovision). Seed it with the device's real site BMC credential (**never
-commit the real password anywhere** — pull it from the site's secure
-credential source, same convention as `LAUNCHPAD-DEPLOYMENT.md`):
+**there are two unrelated BMC credential stores in this stack, and this
+error only ever involves one of them:**
+
+1. **NICo's Vault** (`secrets/machines/bmc/<mac>/root`) — read by NICo's
+   own `bmc_proxy`/Site Explorer for NICo's own operations (health checks,
+   Redfish queries, the pre-"expected-machine-registration" checklist in
+   `LAUNCHPAD-DEPLOYMENT.md`). **DPF's provisioning controller never reads
+   this at all.**
+2. **DPF's `bmc-shared-password` Kubernetes Secret** (plain `Opaque`
+   Secret, key `password`, in `dpf-operator-system`) — this is what the
+   `Initialized`/password-rotation error above is actually about. Source:
+   `doca-platform`'s
+   `internal/provisioning/controllers/dpu/state/redfish/client/client.go`,
+   function `InitPassword`: it reads this Secret, tries logging into the
+   DPU's BMC with that password; if that's `401`, it falls back to
+   NVIDIA's hardcoded BF3/BF4 factory-default password (`0penBmc`, user
+   `root`/`admin`) and tries to **rotate** the BMC's password to match the
+   Secret. If *both* the stored and factory-default logins fail, you get
+   exactly this error. This Secret is set once at `make all-zt` time as
+   the platform-wide "shared DPU BMC password" — if it doesn't match the
+   DPU's actual current password (e.g. it was set wrong at platform
+   install, or the DPU's password was changed out-of-band afterward),
+   every DPU hits this on first contact.
+
+**We first (incorrectly) tried fixing this by seeding NICo's Vault** — that
+did nothing, since DPF's controller doesn't consult it. **The actual fix**
+is updating `bmc-shared-password` to the device's real current BMC
+password:
 
 ```bash
 export KUBECONFIG=~/workspaces/skapon/kubeconfig
-VAULT_TOKEN=$(oc get secret vault-unseal-secret -n nico-system -o jsonpath='{.data.root-token}' | base64 -d)
-for MAC in "<mac-lowercase>" "<MAC-UPPERCASE>"; do
-  oc exec vault-0 -n nico-system -- sh -c \
-    "export VAULT_TOKEN=$VAULT_TOKEN VAULT_SKIP_VERIFY=true && \
-     printf '{\"UsernamePassword\":{\"username\":\"root\",\"password\":\"<REAL_DPU_BMC_PASSWORD>\"}}' \
-     | vault kv put secrets/machines/bmc/$MAC/root -"
-done
+oc create secret generic bmc-shared-password \
+  --from-literal=password='<REAL_DPU_BMC_PASSWORD>' \
+  -n dpf-operator-system --dry-run=client -o yaml | oc apply -f -
 ```
 
-This is the correct, documented mechanism (NICo's `bmc_proxy` reads
-credentials from exactly this `secrets/machines/bmc/<mac>/root` path) — not
-a workaround. It's the same prerequisite `LAUNCHPAD-DEPLOYMENT.md` lists
-before "expected-machine registration"; we're just doing it reactively,
-per-device, instead of ahead of time for all 8.
+**Do both** — seeding NICo's Vault (per `LAUNCHPAD-DEPLOYMENT.md`'s
+existing section) is still a real, separate, needed prerequisite for
+NICo's own later operations; it's just not what fixes *this* error.
 
 **The `DPUDevice` controller does not retry immediately** after a password
-failure — it's on some reconcile backoff (observed: still showing the
-pre-seed error message 25+ seconds after the Vault write landed). Watch for
-the `Initialized` condition's `lastTransitionTime` to actually advance
-rather than assuming an instant retry.
+failure — observed backoff growing (~2min, ~2.5min, ~6min gaps between
+retries in `dpf-provisioning-controller-manager`'s logs, controller name
+`dpudevice`). Watch for the `Initialized` condition's
+`lastTransitionTime` to actually advance, and/or `grep mt2501602kvr` (or
+your device name) in that controller's logs, rather than assuming an
+instant retry.
 
 ---
 
@@ -178,17 +196,19 @@ rather than assuming an instant retry.
   `NodeAttached: True (Success)`, new `DPU` object
   `node-18-3d-2d-9b-b3-f4-mt2501602kvr` created, phase `Initialize
   Interface`.
-- Step 4 (Vault BMC seed): **done** — seeded the real BMC credential
-  (already independently confirmed working via Redfish/SSH earlier in this
-  deployment effort) for both MAC casings of the tray-6 DPU's p0 MAC,
-  confirmed written (`vault kv put` returned a new version for both).
+- Step 4a (Vault BMC seed): **done, but this was the wrong store for this
+  specific error** — seeded `secrets/machines/bmc/<mac>/root` for both MAC
+  casings; real and needed for NICo's own later operations, but DPF's
+  provisioning controller doesn't read it at all. Left in place
+  deliberately (see Step 4 above), not reverted.
+- Step 4b (`bmc-shared-password` Secret, the actual fix): **done** —
+  updated to the DPU's real current BMC password at ~09:50 UTC.
 - **Currently stuck:** `DPUDevice mt2501602kvr`'s `Initialized` condition
-  still shows the pre-seed error (`lastTransitionTime: 09:01:41Z`,
-  unchanged 25+ seconds after the Vault write) — waiting for the
-  controller's next reconcile/retry to pick up the new credential. Being
-  watched; not yet confirmed whether this clears on its own or needs a
-  nudge (e.g. an annotation bump on the `DPUDevice` to force a requeue, not
-  yet attempted).
+  still shows the pre-fix error as of the last check (`lastTransitionTime:
+  09:01:41Z` unchanged) — no controller log entries for this device in the
+  5 minutes before the last check, consistent with the observed growing
+  backoff (~2-6min gaps) rather than a new problem. Watching for the next
+  retry to confirm the fix actually works.
 - **Not yet reached:** `InterfaceInitialized`, `OSInstalled`,
   `Ready`/`Operational` for this DPU object — the original hang this whole
   reprovision was meant to test (whether the flavor fix clears
