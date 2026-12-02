@@ -258,14 +258,56 @@ instant retry.
     (flavor fix + BMC password fix + correct MAC in Vault/DHCP) —
     identical failure, `DPUAgentNotStarted` at the same ~20-minute mark.
     Confirms the remaining gap is independent of every fix in this repo.
-- **Conclusion: this requires DPU OS-level visibility to go further.**
-  Everything diagnosable from Kubernetes/NICo/DPF/switch config has been
-  checked and is either fixed or ruled out. Whether `p0` never gets
-  brought up at all, or something that should trigger DHCP on it never
-  runs, can only be determined from inside the DPU's own OS (console
-  output during boot, `ip addr`/`nmcli` state) — which needs either the
-  OS login credential (unknown — do not brute-force) or physical/rshim
-  console access this environment doesn't currently have a path to.
+- **FINAL ROOT CAUSE, confirmed 2026-12-02 via live BMC SerialConsole
+  capture during an actual boot (passive observation only, no login
+  attempted or credential used beyond the already-documented BMC
+  credential needed to open the console channel itself):**
+
+  The DPU is **not running RHCOS at all**. The console printed the OS's
+  own banner explicitly:
+  ```
+  Ubuntu 24.04.4 LTS compute-tray-6-dpu-os ttyAMA0
+  compute-tray-6-dpu-os login:
+  ```
+  Boot uses `cloud-init` (`DataSourceNoCloud`), `netplan`,
+  `systemd-networkd` → `NetworkManager`, `dnsmasq`, `ubuntu-fan` — the
+  standard NVIDIA "DOCA-on-Ubuntu" stack, not RHCOS/Ignition. The
+  persistent, deliberately-set hostname (`compute-tray-6-dpu-os`, not a
+  generic installer/live name) indicates this is a standing install, not
+  a transient first-stage bootstrap environment.
+
+  Cloud-init's own network snapshot during this boot confirmed `p0`'s MAC
+  as `e0:9d:73:87:03:70` (matching the switch-side finding above exactly)
+  with `Up: True` but **only a link-local IPv6 address — no IPv4 at
+  all**, explaining the "zero DHCP ever observed" finding precisely:
+  this OS's own network stack never gets an IPv4 lease on `p0` either.
+
+  **This means DPF's own provisioning conditions are misleading, not
+  wrong in isolation:** `BFBTransferred: True`, `FWConfigured: True`, and
+  `OSInstalled: True (OemLastState)` are all true from DPF's own
+  bookkeeping/BMC-telemetry perspective, but **the actual BFB flash to
+  RHCOS is not taking effect on this physical hardware** — every reboot
+  just re-boots the device's pre-existing Ubuntu install regardless of
+  what DPF believes it flashed. None of today's fixes (flavor, BMC
+  password, MAC, DHCP allowlist) could possibly have mattered for this
+  specific DPU, because the OS they were meant to support was never
+  actually running.
+
+  **Separately noted:** `bfvcheck` reported a firmware version mismatch —
+  installed `32.49.1014` vs. recommended `32.49.1120` — with an explicit
+  warning that a firmware update has been staged but **requires a true
+  power cycle (not a `GracefulRestart`/warm reboot) to take effect**. All
+  reboots performed today were `ComputerSystem.Reset` with
+  `GracefulRestart`, not a power cycle — worth redoing with an actual
+  power-cycle action, though this is very unlikely to be the primary
+  cause given the OS identity finding above.
+
+- **This is beyond anything fixable from Kubernetes/NICo/DPF config or
+  switch config.** It's a BFB/firmware-level flashing problem on this
+  specific physical hardware. Next step needs either direct host-level
+  reflashing tooling (which itself needs the console access we don't
+  have — circular) or escalation to NVIDIA hardware/firmware support for
+  this specific tray.
 - **Not yet reached:** `InterfaceInitialized`, `OSInstalled`,
   `Ready`/`Operational` for this DPU object — the original hang this whole
   reprovision was meant to test (whether the flavor fix clears
