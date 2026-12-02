@@ -226,12 +226,46 @@ instant retry.
   request/relay path not reaching `nico-dhcp` for this specific physical
   port). This is now the actual blocker to chase, independent of
   everything else fixed in this doc.
-- **Next evidence to gather:** switch-side link/interface status for
-  tray-6's physical p0 port (not yet checked — needs switch SSH access);
-  OS-level network state is not independently checkable without OS
-  console credentials (see `LAUNCHPAD-DEPLOYMENT.md`'s notes on the
-  "don't brute force" constraint — no OS login password is known for this
-  DPU).
+- **Switch-side investigation (2026-12-02, with real switch credentials
+  from the LaunchPad environment docs):**
+  - Found tray-6's actual real `p0` MAC via `gb300-01-gcn-06` port
+    description on `bond3s1`/csl-01: `e0:9d:73:87:03:70` — **not**
+    `e0:9d:73:87:03:85`, which NICo's `DPUDevice`, the Vault BMC
+    credential, and the `nico-dhcp` reservation had all been using this
+    entire deployment. `...85` is actually the DPU's BMC/OOB-side MAC
+    (seen only on VLAN 200), not `p0`'s. Corrected `nico-dhcp`'s
+    allowlist/reservation and seeded Vault for the real MAC (`...70`).
+  - Verified `nico-dhcp`'s relay config on both switches is correct
+    (`server-group nico-dhcp → 172.16.3.251` via `vlan300`) — ruled out.
+  - Found a real discrepancy in EVPN multihoming state: tray-6's
+    `bond3s1` Ethernet Segment shows flags `lf*bs` with no remote-VTEP
+    entry, vs. control-plane-3's `bond16s1` showing `lrx*bA` with an
+    active remote-VTEP (`172.16.1.2`, `MacCnt=1`) — i.e. EVPN has
+    synced control-plane-3's segment between both switches but shows no
+    such sync for tray-6's. Significance not fully confirmed — flagged,
+    not yet proven causal.
+  - **Conclusive negative result:** live `tcpdump` on `bond3s1` filtered
+    to `vlan 300 and (udp port 67 or udp port 68)`, running continuously
+    through an entire real reprovision's OS install and boot
+    (`BFBTransferred` 10:58:44 → `OSInstalled: True` 11:12:37 →
+    `Error (DPUAgentNotStarted)` 11:32:38) captured **zero packets**.
+    This rules out MAC mismatch, relay misconfiguration, and the EVPN
+    discrepancy above as sufficient explanations on their own — a raw
+    broadcast DHCP packet doesn't require any of those to be captured
+    arriving at a physically-connected switch port. **The DPU itself
+    never attempts DHCP on `p0` during boot, full stop.**
+  - Reran the entire sequence with the corrected MAC fully in place
+    (flavor fix + BMC password fix + correct MAC in Vault/DHCP) —
+    identical failure, `DPUAgentNotStarted` at the same ~20-minute mark.
+    Confirms the remaining gap is independent of every fix in this repo.
+- **Conclusion: this requires DPU OS-level visibility to go further.**
+  Everything diagnosable from Kubernetes/NICo/DPF/switch config has been
+  checked and is either fixed or ruled out. Whether `p0` never gets
+  brought up at all, or something that should trigger DHCP on it never
+  runs, can only be determined from inside the DPU's own OS (console
+  output during boot, `ip addr`/`nmcli` state) — which needs either the
+  OS login credential (unknown — do not brute-force) or physical/rshim
+  console access this environment doesn't currently have a path to.
 - **Not yet reached:** `InterfaceInitialized`, `OSInstalled`,
   `Ready`/`Operational` for this DPU object — the original hang this whole
   reprovision was meant to test (whether the flavor fix clears
