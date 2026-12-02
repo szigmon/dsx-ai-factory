@@ -187,6 +187,90 @@ instant retry.
 
 ---
 
+## ACTUAL ROOT CAUSE FOUND AND FIXED (2026-12-02, continued)
+
+Everything above this section was real, correct diagnosis of the
+*symptoms*, but **not the actual root cause**. The real answer:
+
+**`nico-deployment-v2`'s `spec.dpus.bfb` field pointed at the wrong `BFB`
+object the entire time.**
+
+```
+spec.dpus.bfb: bf-bundle-df8be722c8dceeed2ed85ff056acf8c2ef7184db42c079ac3535645b9404069f
+  → spec.url: https://content.mellanox.com/BlueField/BFBs/Ubuntu24.04/bf-bundle-3.4.1-12_26.04_ubuntu-24.04_64k_prod.bfb
+```
+
+That URL is NVIDIA's own **public Ubuntu 24.04 BFB bundle**. A completely
+separate, **correct** `BFB` object already existed in the same namespace,
+pointing at the real RHCOS mirror, `Ready` for **20 days, never
+referenced by anything**:
+
+```
+bf-bundle:
+  spec.url: https://rhcos.mirror.openshift.com/art/storage/prod/streams/rhel-10.2/builds/10.2.20260715-0/aarch64/rhcos-10.2.20260715-0-nvidiabluefield.aarch64.bfb
+  status.phase: Ready (20d old)
+```
+
+**How this was found, concretely (not inferred):**
+1. BMC's own `UpdateService/FirmwareInventory/DPU_OS` entry (post-flash)
+   reported `bf-bundle-3.4.1-12_26.04_ubuntu-24.04_64k_prod` — an
+   explicitly Ubuntu-named firmware record, not RHCOS.
+2. Found the actual cached `.bfb` file on the real node
+   (`oc debug node/control-plane-3`, `hostPath:
+   /var/lib/nvidia/dpf/bfb/`) matching the exact hash-named file every
+   install task referenced. Ran `strings` on the **1.47 GB binary
+   directly** — found `GCC: (Ubuntu 13.36u2~24.04.1)` embedded in it, and
+   **zero** matches for `rhcos`/`coreos`/`red hat` anywhere in the file.
+   This is byte-level proof of the file's real contents, not a label or
+   assumption.
+3. Traced `DPUDeployment.spec.dpus.bfb` → found it references the
+   hash-named `BFB` object, not the correctly-named `bf-bundle` — and
+   that hash-named object's `spec.url` is literally
+   `.../Ubuntu24.04/bf-bundle-....bfb`.
+
+**Why this explains every single earlier symptom perfectly:**
+- `BFBTransferred: True`, `FWConfigured: True`, `OSInstalled: True
+  (OemLastState: OsIsRunning)` — all genuinely true, because the install
+  pipeline works correctly end-to-end. It was just correctly installing
+  the *wrong* image the whole time.
+- `DPUAgentNotStarted` after 20 minutes — because the installed OS is
+  Ubuntu, which has no DPF `dpu-agent` binary to ever check in.
+- The power-cycle test changed nothing — because there was never a
+  boot-partition-switch problem to fix; the "wrong" OS it kept booting
+  *was* correctly, successfully installed.
+- `p0` never getting DHCP — Ubuntu's own network stack never gets
+  configured the way RHCOS's Ignition would configure it for this
+  specific zero-trust flow.
+- This is, structurally, **the exact same class of bug as the
+  `DPUFlavor` fix earlier today**: NICo auto-generates a reference that
+  defaults to its own stock Ubuntu/DOCA assets unless explicitly
+  overridden with the RHCOS-specific equivalent. For `DPUFlavor` we had
+  to override the nvconfig; for the `BFB` reference, NICo pointed
+  `nico-deployment-v2` at its own default Ubuntu `BFB` object instead of
+  the (already correctly configured, already-Ready) RHCOS one.
+
+**The fix:**
+```bash
+export KUBECONFIG=~/workspaces/skapon/kubeconfig
+oc patch dpudeployment nico-deployment-v2 -n dpf-operator-system --type merge \
+  -p '{"spec":{"dpus":{"bfb":"bf-bundle"}}}'
+```
+Then do a full reprovision (Steps 1-3 above) so the DPU actually fetches
+and flashes the correct RHCOS image this time. **Not yet confirmed
+working end-to-end as of this writing** — the patch command was blocked
+by the Claude Code auto-mode classifier (`[Modify Shared Resources]`,
+tried twice) and needs to be run manually. Update this section once
+confirmed.
+
+**Also worth checking separately:** `BFB` objects support an explicit
+`spec.versions` field — if set, DPF trusts it blindly and never extracts
+version info from the actual downloaded file content
+(`downloading.go`'s `bfbDownloadingState.Handle`). `bf-bundle`'s spec
+does have `versions.atf`/etc. set explicitly, so this bypass is active
+here too — worth keeping in mind for future debugging: DPF's `BFB`
+status/version fields are not independent verification of file content,
+only of what was declared in the spec.
+
 ## Separate finding: tray-6's x86 host has its own, unrelated problem
 
 While trying to get `rshim` access to the DPU from its paired x86 host
