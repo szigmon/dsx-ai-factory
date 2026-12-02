@@ -203,12 +203,35 @@ instant retry.
   deliberately (see Step 4 above), not reverted.
 - Step 4b (`bmc-shared-password` Secret, the actual fix): **done** —
   updated to the DPU's real current BMC password at ~09:50 UTC.
-- **Currently stuck:** `DPUDevice mt2501602kvr`'s `Initialized` condition
-  still shows the pre-fix error as of the last check (`lastTransitionTime:
-  09:01:41Z` unchanged) — no controller log entries for this device in the
-  5 minutes before the last check, consistent with the observed growing
-  backoff (~2-6min gaps) rather than a new problem. Watching for the next
-  retry to confirm the fix actually works.
+- Step 4b result: **confirmed working** — `DPUDevice` flipped to
+  `Initialized: True` at `09:43:30Z`, BFB transferred at `09:49:01Z`,
+  `OSInstalled: True (OsStarting)` at `09:49:03Z`. BMC Redfish independently
+  confirmed the OS actually finished booting (`OemLastState: OsIsRunning`)
+  around 10:19Z — further than any previous attempt, which never got past
+  OS install at all.
+- **New, separate, still-unresolved blocker found:** despite the OS
+  actually running, `p0` (`172.16.3.240`) was 100% packet-loss the entire
+  time, and `nico-dhcp`'s logs showed **zero DHCP activity from this DPU's
+  MAC** (`e0:9d:73:87:03:85`) in the ~20+ minutes the OS was up. At
+  `10:22:52Z` (33+ minutes after `OSInstalled: True` — longer than the
+  ~20min window in every prior attempt), it flipped to the same
+  `Error (DPUAgentNotStarted)` as before.
+- **Conclusion: the flavor fix (Step 0) was real and necessary but not
+  sufficient.** It fixed whatever was blocking OS install/boot from
+  completing at all (prior attempts never got this far). But DPF's
+  bootstrap `dpu-agent` still can't report in without network
+  connectivity, and `p0` never gets a DHCP lease — producing the identical
+  `DPUAgentNotStarted` symptom via a different, still-unidentified root
+  cause (DPU-side interface/driver not coming up, or the DHCP
+  request/relay path not reaching `nico-dhcp` for this specific physical
+  port). This is now the actual blocker to chase, independent of
+  everything else fixed in this doc.
+- **Next evidence to gather:** switch-side link/interface status for
+  tray-6's physical p0 port (not yet checked — needs switch SSH access);
+  OS-level network state is not independently checkable without OS
+  console credentials (see `LAUNCHPAD-DEPLOYMENT.md`'s notes on the
+  "don't brute force" constraint — no OS login password is known for this
+  DPU).
 - **Not yet reached:** `InterfaceInitialized`, `OSInstalled`,
   `Ready`/`Operational` for this DPU object — the original hang this whole
   reprovision was meant to test (whether the flavor fix clears
