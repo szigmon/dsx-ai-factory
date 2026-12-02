@@ -436,13 +436,63 @@ instant retry.
   the bastion), or direct NVIDIA/network engineering involvement to
   trace the exact failure point.
 
-  **Next concrete step, if continuing:** find or create a real test
-  client on `172.16.3.0/24` itself (not the bastion, not a switch CPU)
-  to properly test `172.16.3.253:8080` reachability — e.g., a temporary
-  pod/VM attached to that network, or coordinate with whoever can
-  access `control-plane-3` directly (the node actually running
-  `nico-pxe`) to curl the VIP from there. That's the only way to get a
-  trustworthy answer to "is this VIP actually broken."
+  **Dead end, confirmed via source code:** checked `doca-platform`'s real
+  (non-mock) source for `BootSourceOverride`/`UefiHttp` — it appears
+  **only** in a test mock, never in the actual provisioning controller.
+  DPF's real mechanism (`installing.go`) is: call Redfish
+  `client.InstallBFB(...)` once (BMC pulls/flashes the BFB directly as an
+  async Task), poll that Task to 100% (`BFBTransferred: True`), then just
+  poll `GetSystem().BootProgress.OemLastState` waiting for `"OsIsRunning"`
+  (`OSInstalled: True`) — DPF never touches boot-order/override settings
+  at all. The whole UEFI-HTTP-boot/VRF-isolation thread above was
+  investigating a mechanism DPF doesn't actually use for this. The
+  individual facts found there are still true (nico-pxe's VIP genuinely
+  works when tested from a real host on that subnet via
+  `oc debug node/control-plane-3`, confirmed `HTTP/1.1 404` response; the
+  OOB/INBAND VRF separation genuinely exists) — just not relevant to this
+  specific failure.
+
+  **Verified the BFB transfer itself is completely real**, via the
+  BMC's own Redfish `TaskService` history (`GET
+  /redfish/v1/TaskService/Tasks/{0,1,3,5,7}` — one task per
+  attempt today and historically): every single BFB-install task shows
+  genuine gradual progress over real time (minutes, not instant:
+  7%→20%→34%→... →100%) referencing the actual RHCOS bf-bundle image,
+  ending with the BMC's own explicit message **"Device 'DPU' successfully
+  updated with image '...bf-bundle....bfb'."** This happened identically
+  on 2026-11-30, 2026-12-01, and twice on 2026-12-02. The download and
+  flash step is not silently failing or being skipped — it's genuinely
+  succeeding every time. (Separately: firmware-update sub-tasks on the
+  same Task list show `"skipped because Component image is identical"`
+  even though `bfvcheck` reports a real version mismatch — a smaller,
+  separate oddity, not pursued further.)
+
+  **Tested the one remaining concrete hypothesis: does it need a true
+  power cycle, not a warm reboot, to actually switch boot target?**
+  `bfvcheck` explicitly said a staged firmware update "must be power
+  cycled... to take effect" — plausible the same applies to the
+  BFB/boot-partition switch. Triggered `ComputerSystem.Reset` with
+  `ResetType: "PowerCycle"` (a real power cycle, not `GracefulRestart`)
+  after a fresh, confirmed-successful BFB install. **Identical result**
+  — console still shows `compute-tray-6-dpu-os login:`, the same
+  pre-existing Ubuntu OS. Ruled out: this isn't a reset-type issue either
+  (tested `GracefulRestart` four times and a real `PowerCycle` once, all
+  identical outcomes).
+
+  **Conclusion, now narrowed about as far as possible without OS/disk
+  access:** the BFB genuinely downloads and the BMC genuinely reports a
+  successful device update, but nothing about the boot process ever
+  switches away from the pre-existing Ubuntu install — not across reset
+  types, not across five independent attempts. No trace of `ostree`,
+  `Ignition`, or any BlueField-OCP-layer component in any captured boot,
+  ever. This is consistent with the BFB write landing somewhere other
+  than the active boot partition, or a boot-selection mechanism on this
+  specific hardware/firmware that never gets updated despite the BMC's
+  own success report. This is a firmware/BMC-internal behavior we have
+  no visibility into and can't influence from Kubernetes, NICo, DPF
+  config, or the network — resolving it needs either real disk/OS-level
+  access to this DPU (to directly inspect partitions/boot variables) or
+  NVIDIA firmware/hardware support for this specific tray.
 - **Not yet reached:** `InterfaceInitialized`, `OSInstalled`,
   `Ready`/`Operational` for this DPU object — the original hang this whole
   reprovision was meant to test (whether the flavor fix clears
