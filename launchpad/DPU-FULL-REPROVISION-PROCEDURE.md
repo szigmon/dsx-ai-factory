@@ -648,3 +648,86 @@ Kubernetes/NICo/DPF/switch config:
    `InterfaceInitialized` → `OSInstalled` → `Ready`/`Operational` — this is
    the actual test of whether Step 0's flavor fix resolves the original
    `DPUAgentNotStarted` hang.
+
+## UPDATE 2026-12-03: actual root cause found, RHCOS now boots, new blocker
+
+The "Conclusion" above (BMC/firmware-internal, needs NVIDIA support) is
+**superseded**. The real root cause had nothing to do with reset types or
+boot-partition switching — it was a config bug, fully within our control.
+
+**Root cause:** `nico-deployment-v2.spec.dpus.bfb` referenced the wrong
+`BFB` object the entire time:
+
+```
+spec.dpus.bfb: bf-bundle-df8be722c8dceeed2ed85ff056acf8c2ef7184db42c079ac3535645b9404069f
+  -> spec.url: https://content.mellanox.com/BlueField/BFBs/Ubuntu24.04/bf-bundle-3.4.1-12_26.04_ubuntu-24.04_64k_prod.bfb
+```
+
+A correct `bf-bundle` object (pointing at the RHCOS mirror) existed,
+`Ready`, unused, for 20 days. Confirmed at the byte level: `strings` on the
+actual cached `.bfb` file under `/var/lib/nvidia/dpf/bfb/` on
+`control-plane-3` showed `GCC: (Ubuntu 13.36u2~24.04.1)`, zero
+`rhcos`/`coreos`/`red hat` matches. Independently confirmed via the BMC's
+`UpdateService/FirmwareInventory`, where `DPU_OS` reported the same Ubuntu
+filename.
+
+**Fix 1:**
+
+```bash
+oc patch dpudeployment nico-deployment-v2 -n dpf-operator-system --type merge \
+  -p '{"spec":{"dpus":{"bfb":"bf-bundle"}}}'
+```
+
+**Fix 2 (surfaced immediately after fix 1):** DPF matches a `bf.cfg`
+Ignition template to a device via six annotations on a `ConfigMap`
+(`provisioning.dpu.nvidia.com/bfcfg-template-{bfb,cluster,dpuflavor}-{name,namespace}`,
+see `pkg/bfcfg/bfcfg.go`) — exactly one must match, or
+`BFBPrepared=False(FailedToGenerateBFConfig)`. The ConfigMap with the
+correct NICo+zero-trust flavor content (`bfcfg-doca-nico-v2.cfg`) was still
+annotated for the old Ubuntu BFB. Fixed:
+
+```bash
+oc patch configmap bfcfg-doca-nico-v2.cfg -n dpf-operator-system --type merge \
+  -p '{"metadata":{"annotations":{"provisioning.dpu.nvidia.com/bfcfg-template-bfb-name":"bf-bundle"}}}'
+```
+
+Confirmed the active `DPUFlavor` (`carbide-dpu-flavor-c1054dd718ef7ef7`,
+referenced by `nico-deployment-v2`) has `spec.dpuMode: zero-trust` and the
+NICo-specific config files (`nico-configure-ovn-encap-ip`,
+`nico-ovn-encap-ip.service`) — this is the correct combined NICo+DPF
+zero-trust flavor, distinct from the plain `flavor-zt` (no NICo files) and
+the GB200 variant (`carbide-dpu-flavor-gb200-*`, used by other
+deployments).
+
+**Result after both fixes**, on a fresh reprovision (old `DPU`/`DPUDevice`
+deleted, recreated by NICo): `BFBPrepared=True` at 10:52:17Z,
+`BFBTransferred=True` at 10:58:26Z (genuine RHCOS image, not Ubuntu),
+`OSInstalled` tracked `OemLastState` through a real boot sequence —
+`OsStarting` -> (self-triggered reboot, consistent with the known
+`WITH_NIC_FW_UPDATE=yes`/`UPDATE_ATF_UEFI=yes` bfcfg params requiring a
+power cycle to apply) -> `BL31` -> `UEFI` -> `OsStarting` again at
+11:36:59Z. **Live serial console confirmed this is genuinely RHCOS
+booting** (`devlink-activate.service` is a real RHCOS/systemd unit, never
+seen in any of the five earlier Ubuntu boots).
+
+**New blocker, one layer further in:** `devlink-activate.service` hangs
+on boot — console showed it "running (13min+ / no limit)" with no
+progress. DPF's overall provisioning timeout (1 hour, starting at
+`BFBPrepared`) fired at 11:52:23Z: `OSInstalled=False(InstallationTimeout)`,
+DPU moved to `Error` phase, before the unit ever completed.
+
+Plausible link to the firmware mismatch noted earlier in this doc
+(`bfvcheck`: installed NIC FW `32.49.1014` vs recommended `32.49.1120`,
+"must be power cycled for changes to take effect") — `devlink-activate`
+applies devlink/NIC firmware params at boot and could be waiting on a
+firmware response. Not yet confirmed; next step is to catch it live and
+check `journalctl`/`dmesg` for what `devlink-activate.service` is actually
+blocked on, and check devlink/mlx5 state via the BMC or a fresh reprovision
+attempt.
+
+**Takeaway for status reporting:** the BFB-reference and bf.cfg-annotation
+fixes are the real, confirmed fix for "DPU installs Ubuntu instead of
+RHCOS" — not a side issue. They got the device to genuinely boot RHCOS for
+the first time in this whole investigation. The remaining blocker
+(`devlink-activate.service` hang) is new and narrower, one boot-stage
+further than anything seen before.
